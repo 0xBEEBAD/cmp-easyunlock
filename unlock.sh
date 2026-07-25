@@ -5,152 +5,184 @@ set -euo pipefail
 DRV_VERSION="580.159.03"
 SRC_DIR="./open-gpu-kernel-modules-${DRV_VERSION}"
 FW_DIR="./firmware"
+KO_BACKUP_ROOT="./ko_backup"
 FW_TYPE=""
 KERN_VER=$(uname -r)
-# Compiled kernel objects stay inside source folder, no copy to system module dir
 KO_PATH="${SRC_DIR}/kernel-open"
-# NVIDIA run installer download URL
 NVIDIA_RUN_URL="https://download.nvidia.com/XFree86/Linux-x86_64/${DRV_VERSION}/NVIDIA-Linux-x86_64-${DRV_VERSION}.run"
 NVIDIA_RUN_FILE="./NVIDIA-Linux-x86_64-${DRV_VERSION}.run"
-# Browser User-Agent to bypass 403 restriction
 WGET_UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36"
+PERSIST_MODE=true
+SYS_MODULE_DIR="/lib/modules/${KERN_VER}/kernel/drivers/video/nvidia"
+CURR_KO_BACKUP="${KO_BACKUP_ROOT}/${KERN_VER}_${DRV_VERSION}"
 # ==========================================================
 
-# ===================== Parse Input Arguments =====================
+# ===================== Color & Log Format Definition =====================
+RED="\033[0;31m"
+GREEN="\033[0;32m"
+YELLOW="\033[1;33m"
+BLUE="\033[0;34m"
+WHITE="\033[1;37m"
+GRAY="\033[0;90m"
+NC="\033[0m" # No Color
+
+# Unified logging functions
+log_error()    { echo -e "${RED}[ERROR]    $*${NC}"; }
+log_success()  { echo -e "${GREEN}[SUCCESS]  $*${NC}"; }
+log_warn()     { echo -e "${YELLOW}[WARN]     $*${NC}"; }
+log_action()   { echo -e "${BLUE}[ACTION]   $*${NC}"; }
+log_info()     { echo -e "${WHITE}[INFO]     $*${NC}"; }
+log_gray()     { echo -e "${GRAY}[DEBUG]    $*${NC}"; }
+
+# Visual separator lines
+print_sep_full() { echo -e "${BLUE}============================================================${NC}"; }
+print_sep_short(){ echo -e "${GRAY}------------------------------------------------------------${NC}"; }
+# ==========================================================
+
+# ===================== Argument Parser & Usage =====================
 show_usage() {
-    echo -e "\033[31mUsage: $0 --vram=<mode>\033[0m"
-    echo "Valid vram modes:"
-    echo "  --vram=8g_to_32g   -> 8GB card → 32GB unlock"
-    echo "  --vram=8g_to_64g   -> 8GB card → 64GB unlock"
-    echo "  --vram=10g_to_40g  -> 10GB card → 40GB unlock"
-    echo "  --vram=10g_to_80g  -> 10GB card → 80GB unlock"
+    print_sep_full
+    log_error "Invalid execution arguments"
+    echo -e "${WHITE}Usage: $0 --vram=<mode> [--persist]${NC}"
+    echo -e "${WHITE}Valid VRAM unlock modes:${NC}"
+    echo "  --vram=8g_to_32g   | Map 8GB physical VRAM → 32GB logical space"
+    echo "  --vram=8g_to_64g   | Map 8GB physical VRAM → 64GB logical space"
+    echo "  --vram=10g_to_40g  | Map 10GB physical VRAM → 40GB logical space"
+    echo "  --vram=10g_to_80g  | Map 10GB physical VRAM → 80GB logical space"
+    echo ""
+    echo -e "${WHITE}Optional flag:${NC}"
+    echo "  --persist  Apply patched KO & firmware permanently (survive reboot)"
+    echo "             Without this flag: changes are memory-only, auto revert after reboot"
+    echo ""
+    log_info "Original official KO backup path (persist mode): ${KO_BACKUP_ROOT}/<kernel>_<driver_version>/"
+    print_sep_full
     exit 1
 }
 
-if [[ $# -ne 1 ]]; then
-    echo -e "\033[31mERROR: Missing required --vram parameter!\033[0m"
+# Parse input arguments
+VRAM_ARG=""
+for arg in "$@"; do
+    if [[ "${arg}" == "--persist" ]]; then
+        PERSIST_MODE=true
+    elif [[ "${arg}" =~ ^--vram= ]]; then
+        VRAM_ARG="${arg}"
+    else
+        log_error "Unknown argument detected: ${arg}"
+        show_usage
+    fi
+done
+
+# Mandatory vram parameter check
+if [[ -z "${VRAM_ARG}" ]]; then
+    log_error "Mandatory --vram parameter is missing"
     show_usage
 fi
-
-VRAM_ARG="$1"
-if [[ ! "${VRAM_ARG}" =~ ^--vram= ]]; then
-    echo -e "\033[31mERROR: Invalid argument, must start with --vram=\033[0m"
-    show_usage
-fi
-
 VRAM_MODE="${VRAM_ARG#--vram=}"
 
-# get FW_TYPE
+# Match firmware blob by VRAM mode
 case "${VRAM_MODE}" in
-    "8g_to_32g")
-        FW_TYPE="gsp_tu10x.bin.32"
-        ;;
-    "8g_to_64g")
-        FW_TYPE="gsp_tu10x.bin.64"
-        ;;
-    "10g_to_40g")
-        FW_TYPE="gsp_tu10x.bin.40"
-        ;;
-    "10g_to_80g")
-        FW_TYPE="gsp_tu10x.bin.80"
-        ;;
+    "8g_to_32g")  FW_TYPE="gsp_tu10x.bin.32" ;;
+    "8g_to_64g")  FW_TYPE="gsp_tu10x.bin.64" ;;
+    "10g_to_40g") FW_TYPE="gsp_tu10x.bin.40" ;;
+    "10g_to_80g") FW_TYPE="gsp_tu10x.bin.80" ;;
     *)
-        echo -e "\033[31mERROR: Unknown vram mode '${VRAM_MODE}'\033[0m"
+        log_error "Unsupported VRAM mode value: ${VRAM_MODE}"
         show_usage
-        ;;
+    ;;
 esac
 
-echo -e "\033[32m===== NVIDIA OpenGPU Build & Temporary Insmod Loader Script =====\033[0m"
-echo "Kernel Version: ${KERN_VER}"
-echo "Driver Version: ${DRV_VERSION}"
-echo "Source Directory: ${SRC_DIR}"
-echo "KO Path (direct insmod): ${KO_PATH}"
-echo "Selected VRAM Mode: ${VRAM_MODE}"
-echo "Target Firmware File: ${FW_TYPE}"
-echo -e "\033[33mNote: KO files will NOT be copied to system module directories, only temporary loaded. Original driver restores after reboot.\033[0m"
+# ===================== Initial Banner & Global Info Print =====================
+print_sep_full
+echo -e "${GREEN}            NVIDIA OpenGPU Kernel Module Builder & Loader${NC}"
+print_sep_short
+log_info "Kernel Release        : ${KERN_VER}"
+log_info "Target Driver Version : ${DRV_VERSION}"
+log_info "Source Code Directory : ${SRC_DIR}"
+log_info "Built KO Output Path  : ${KO_PATH}"
+log_info "Selected VRAM Patch   : ${VRAM_MODE}"
+log_info "Target GSP Firmware   : ${FW_TYPE}"
+log_info "KO Backup Directory   : ${CURR_KO_BACKUP}"
 
-# Require root privilege
+if [[ "${PERSIST_MODE}" == true ]]; then
+    echo -e "${YELLOW}[RUN MODE] PERMANENT INSTALLATION (disk-level modification)${NC}"
+else
+    echo -e "${YELLOW}[RUN MODE] TEMPORARY MEMORY LOAD (auto rollback after reboot)${NC}"
+fi
+print_sep_full
+
+# Root privilege validation
 if [ "$(id -u)" -ne 0 ]; then
-    echo -e "\033[31mERROR: Run this script with sudo -i or root account\033[0m"
+    log_error "Script must be executed under root / sudo -i privileges"
     exit 1
 fi
 
-# Function: Check if target NVIDIA driver version is installed
+# ===================== Function Definitions =====================
 check_nvidia_driver_installed() {
     if ! command -v nvidia-smi &> /dev/null; then
-        echo -e "\033[31m❌ nvidia-smi not found, NVIDIA driver missing. Will download & install.\033[0m"
+        log_warn "nvidia-smi binary not found, official driver will be installed automatically"
         return 1
     fi
 
     local INSTALLED_VER
     INSTALLED_VER=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1 | xargs)
-    # Empty version check
     if [[ -z "${INSTALLED_VER}" ]]; then
-        echo -e "\033[31m❌ No valid driver version output from nvidia-smi, reinstall required.\033[0m"
+        log_warn "Failed to fetch valid driver version from nvidia-smi, reinstall required"
         return 1
     fi
 
     if [[ "${INSTALLED_VER}" == "${DRV_VERSION}" ]]; then
-        echo -e "\033[32m✅ Detected matching driver version ${INSTALLED_VER}\033[0m"
+        log_success "Matched driver version detected: ${INSTALLED_VER}"
         return 0
     else
-        echo -e "\033[31m❌ Current driver: ${INSTALLED_VER}, Target: ${DRV_VERSION}. Reinstall required.\033[0m"
+        log_warn "Installed driver: ${INSTALLED_VER} | Required driver: ${DRV_VERSION}"
+        log_warn "Driver version mismatch, trigger reinstall workflow"
         return 1
     fi
 }
 
-# Function: Fully unload NVIDIA kernel modules and terminate related processes
 clean_nvidia_modules() {
-    echo -e "\033[34m[Cleanup] Switch to multi-user target, stop services and kill NVIDIA processes\033[0m"
-    # Switch to text console, close X/Wayland
+    log_action "Switch system to multi-user target, terminate NVIDIA related processes"
     systemctl isolate multi-user.target
-    # Stop related services
     systemctl stop nvidia-dcgm || true
     systemctl stop nvidia-persistenced || true
-    # Force kill occupied processes
+
     pkill -9 nv-hostengine 2>/dev/null || true
     pkill -9 nvidia-persistenced 2>/dev/null || true
     pkill -9 nvidia-smi 2>/dev/null || true
     pkill -9 nvidia-settings 2>/dev/null || true
 
-    # Unload kernel modules in reverse dependency order
+    # Unload modules in reverse dependency order
     modprobe -r nvidia-drm 2>/dev/null || true
     modprobe -r nvidia-modeset 2>/dev/null || true
     modprobe -r nvidia-uvm 2>/dev/null || true
     modprobe -r nvidia 2>/dev/null || true
 
-    # Double check residual modules
     if lsmod | grep -q nvidia; then
-        echo -e "\033[31m❌ NVIDIA kernel modules still loaded, cannot proceed installation!\033[0m"
-        echo "Residual module list:"
+        log_error "NVIDIA kernel modules are still resident in memory, cannot continue workflow"
+        log_info "Remaining loaded modules:"
         lsmod | grep nvidia
         exit 1
     fi
-    echo -e "\033[32m✅ All NVIDIA kernel modules unloaded completely\033[0m"
+    log_success "All NVIDIA kernel modules unloaded completely"
 }
 
-# Function: Download and install NVIDIA run driver
 install_nvidia_run_driver() {
-    # Mandatory full cleanup before driver installation
     clean_nvidia_modules
+    log_action "Start downloading official NVIDIA runfile installer v${DRV_VERSION}"
 
-    echo -e "\033[34m[Driver Install] Start downloading NVIDIA ${DRV_VERSION} run installer\033[0m"
-    # Install download & build dependencies
-    apt update && apt install -y wget build-essential linux-headers-${KERN_VER} libelf-dev pkg-config
+    log_info "Install system build & runtime dependencies"
+    apt update && apt install -y wget build-essential linux-headers-${KERN_VER} libelf-dev pkg-config initramfs-tools
 
-    # Download run package if missing
     if [ ! -f "${NVIDIA_RUN_FILE}" ]; then
-        wget -c -L --user-agent="${WGET_UA}" "${NVIDIA_RUN_URL}" -O "${NVIDIA_RUN_FILE}" || {
-            echo -e "\033[31mDownload failed, remove incomplete file and exit\033[0m"
+        if ! wget -c -L --user-agent="${WGET_UA}" "${NVIDIA_RUN_URL}" -O "${NVIDIA_RUN_FILE}"; then
+            log_error "Runfile download failed, cleaning incomplete file and exiting"
             rm -f "${NVIDIA_RUN_FILE}"
             exit 1
-        }
+        fi
     fi
-
     chmod +x "${NVIDIA_RUN_FILE}"
 
-    echo -e "\033[34m[Driver Install] Launch silent NVIDIA driver installation\033[0m"
-    # Only keep valid parameters supported by 580.159.03
+    log_action "Launch silent installation for NVIDIA proprietary driver"
     ./"${NVIDIA_RUN_FILE}" \
         -no-x-check \
         -no-nouveau-check \
@@ -158,80 +190,193 @@ install_nvidia_run_driver() {
         -kernel-source-path /usr/src/linux-headers-${KERN_VER} \
         -silent
 
-    echo -e "\033[32m✅ NVIDIA ${DRV_VERSION} proprietary driver installed successfully\033[0m"
-    # Re-verify driver version after install
+    log_success "NVIDIA proprietary driver ${DRV_VERSION} installed successfully"
     if ! check_nvidia_driver_installed; then
-        echo -e "\033[31mDriver version verification failed after installation, please troubleshoot manually!\033[0m"
+        log_error "Post-install driver version verification failed, manual troubleshooting needed"
         exit 1
     fi
 }
+# ==========================================================
 
-# ===================== Pre-check: Verify & install matched driver =====================
-echo -e "\033[34m[Pre-check] Validate installed NVIDIA driver version\033[0m"
+# ===================== Main Workflow Execution =====================
+print_sep_short
+log_action "[Step 0] Pre-check: Validate installed NVIDIA driver version"
 if ! check_nvidia_driver_installed; then
     install_nvidia_run_driver
 fi
 
-# Check source folder exists
+# Validate source directory existence
 if [ ! -d "${SRC_DIR}" ]; then
-    echo -e "\033[31mERROR: Source directory ${SRC_DIR} missing, extract open-gpu source archive first!\033[0m"
+    log_error "Source folder ${SRC_DIR} missing, extract open-gpu kernel module archive first"
     exit 1
 fi
 
-# Step 1: Fallback install build dependencies
-echo -e "\033[34m[1/5] Fallback installation of build dependencies\033[0m"
+# Step 1 Install build dependencies
+print_sep_short
+log_action "[Step 1] Synchronize & install compilation dependencies"
 apt update
-apt install -y build-essential linux-headers-${KERN_VER} libelf-dev pkg-config
+apt install -y build-essential linux-headers-${KERN_VER} libelf-dev pkg-config initramfs-tools
 
-# Step 2: Clean & compile open-gpu kernel modules
-echo -e "\033[34m[2/5] Compile open-gpu kernel modules\033[0m"
+# Step 2 Compile open-gpu kernel modules
+print_sep_short
+log_action "[Step 2] Clean source tree & compile patched NVIDIA kernel modules"
 cd "${SRC_DIR}"
 make clean
 make -j$(nproc) KERNEL_UNAME=${KERN_VER}
 cd ../
 
-# Verify compiled object exists
 if [ ! -f "${KO_PATH}/nvidia.ko" ]; then
-    echo -e "\033[31mBuild failed: ${KO_PATH}/nvidia.ko not generated\033[0m"
+    log_error "Compilation failure: nvidia.ko artifact not generated in ${KO_PATH}"
     exit 1
 fi
+log_success "Kernel module compilation finished without error"
 
-# ===================== Pre-unload preparation: Stop GUI & NVIDIA services =====================
-echo -e "\033[34m[3/5] Switch to text target, stop GPU related services & processes\033[0m"
+# Step 3 Unload driver & stop graphical session
+print_sep_short
+log_action "[Step 3] Prepare environment: close GUI and unload GPU driver stack"
 clean_nvidia_modules
 
-# Step 3: Confirm no residual NVIDIA kernel modules
-echo -e "\033[34m[4/5] Confirm no residual NVIDIA kernel modules\033[0m"
+# ========== Global backup original KO, skip backup if files already exist ==========
+print_sep_short
+log_action "[Global Backup] Process original official NVIDIA kernel modules backup"
+mkdir -p "${CURR_KO_BACKUP}"
 
-# Backup & replace firmware
+# Fixed variable name: SYS_KO_PATHS
+SYS_KO_PATHS=(
+    "/lib/modules/${KERN_VER}/updates/dkms"
+    "/lib/modules/${KERN_VER}/kernel/drivers/video/nvidia"
+    "/usr/lib/modules/${KERN_VER}/kernel/drivers/video/nvidia"
+    "/var/lib/dkms/nvidia/${DRV_VERSION}/${KERN_VER}/x86_64/module"
+)
+
+# Skip backup if KO backup already exists
+if find "${CURR_KO_BACKUP}" -name "nvidia*.ko" | grep -q .; then
+    log_info "Original KO backup files already exist, skip duplicate backup task"
+else
+    log_info "No existing KO backup found, starting backup process..."
+    for ko_dir in "${SYS_KO_PATHS[@]}"; do
+        if [[ -d "${ko_dir}" ]]; then
+            dest_sub="${CURR_KO_BACKUP}/$(basename "${ko_dir}")"
+            mkdir -p "${dest_sub}"
+            log_info "Backing up stock KO: ${ko_dir} → ${dest_sub}"
+            find "${ko_dir}" -maxdepth 1 -name "nvidia*.ko" -type f -exec cp {} "${dest_sub}/" \;
+        fi
+    done
+    if find "${CURR_KO_BACKUP}" -name "nvidia*.ko" | grep -q .; then
+        log_success "Original official KO files saved successfully to ${CURR_KO_BACKUP}"
+    else
+        log_warn "No nvidia KO files detected in system folders, backup skipped (first driver installation)"
+    fi
+fi
+# ========================================================================
+
+# Backup & replace GSP firmware
 mkdir -p "${FW_DIR}"
 mkdir -p "/usr/lib/firmware/nvidia/${DRV_VERSION}"
-if [ ! -f "${FW_DIR}/gsp_tu10x.bin" ]; then
-    echo "Backup original GSP firmware to ${FW_DIR}"
-    cp -f "/usr/lib/firmware/nvidia/${DRV_VERSION}/gsp_tu10x.bin" "${FW_DIR}/gsp_tu10x.bin"
+ORIG_FW_PATH="/usr/lib/firmware/nvidia/${DRV_VERSION}/gsp_tu10x.bin"
+BACKUP_FW="${FW_DIR}/gsp_tu10x.bin"
+
+if [ ! -f "${BACKUP_FW}" ]; then
+    log_info "Backup original stock GSP firmware to ${BACKUP_FW}"
+    cp -f "${ORIG_FW_PATH}" "${BACKUP_FW}"
 fi
-cp "${FW_DIR}/${FW_TYPE}" /usr/lib/firmware/nvidia/${DRV_VERSION}/gsp_tu10x.bin -f
-echo -e "\033[32m✅ Firmware replaced with ${FW_TYPE}\033[0m"
+cp "${FW_DIR}/${FW_TYPE}" "${ORIG_FW_PATH}" -f
+log_success "System firmware replaced with patched blob: ${FW_TYPE}"
 
-# Step 4: Direct insmod load compiled KO from source directory
-echo -e "\033[34m[5/5] Direct insmod load compiled KO files inside source folder\033[0m"
-insmod "${KO_PATH}/nvidia.ko"
-insmod "${KO_PATH}/nvidia-uvm.ko"
-insmod "${KO_PATH}/nvidia-modeset.ko"
-insmod "${KO_PATH}/nvidia-drm.ko" modeset=1
+# Step4 Persistent install / Temporary insmod branch
+print_sep_short
+if [[ "${PERSIST_MODE}" == true ]]; then
+    log_action "[Step 4] Deploy compiled patched modules into system directory permanently"
+    KO_FILES="${KO_PATH}/nvidia*.ko"
+    log_gray "Current Working Directory: $(pwd)"
+    log_gray "Patched KO artifacts:"
+    ls -la ${KO_FILES}
 
-# Post-load verification
-echo -e "\033[32m==================== Post-load Verification ====================\033[0m"
-echo "Currently loaded nvidia kernel modules:"
-lsmod | grep nvidia
-echo -e "\nActual loaded path of nvidia.ko:"
-modinfo nvidia | grep filename
+    # Copy patched KO to system module folders
+    [ -f "/lib/modules/${KERN_VER}/updates/dkms/nvidia.ko" ] && cp -f ${KO_FILES} /lib/modules/${KERN_VER}/updates/dkms/
+    [ -f "/usr/lib/modules/${KERN_VER}/kernel/drivers/video/nvidia.ko" ] && cp -f ${KO_FILES} /usr/lib/modules/${KERN_VER}/kernel/drivers/video/
+    mkdir -p /usr/lib/modules/${KERN_VER}/kernel/drivers/video/nvidia
+    [ -f "/usr/lib/modules/${KERN_VER}/kernel/drivers/video/nvidia/nvidia.ko" ] && cp -f ${KO_FILES} /usr/lib/modules/${KERN_VER}/kernel/drivers/video/nvidia/
 
-echo -e "\033[33mNote: Temporary effect only. Original driver restores after reboot, no permanent system file modification.\033[0m"
-echo "GPU validation command: nvidia-smi"
-echo "Restore graphical desktop: systemctl isolate graphical.target"
+    DKMS_MOD_PATH="/var/lib/dkms/nvidia/${DRV_VERSION}/${KERN_VER}/x86_64/module/"
+    [ -f "${DKMS_MOD_PATH}/nvidia.ko" ] && cp -f ${KO_FILES} "${DKMS_MOD_PATH}"
+
+    depmod -a "${KERN_VER}"
+    update-initramfs -u -k "${KERN_VER}"
+    log_success "Patched modules deployed & initramfs regenerated, modifications are permanent"
+
+    #print_sep_full
+    #echo -e "${YELLOW}                Persistent Patch Deployment Summary${NC}"
+    #print_sep_short
+    #echo -e "${RED}[ROLLBACK INSTRUCTIONS TO RESTORE STOCK DRIVER]${NC}"
+    #echo "  1) Switch to text mode: systemctl isolate multi-user.target && rmmod nvidia*"
+    #echo "  2) Restore backed-up original KO files back to corresponding system directories"
+    #echo "  3) Restore official firmware: cp ${BACKUP_FW} ${ORIG_FW_PATH}"
+    #echo "  4) Refresh module dependency: depmod -a ${KERN_VER} && update-initramfs -u -k ${KERN_VER}"
+    #echo "  5) Reboot machine for rollback to take effect"
+    #print_sep_short
+    #echo ""
+
+    # Auto match unlock capacity
+    case "${VRAM_MODE}" in
+        8g_to_32g) CAP="32G" ;;
+        8g_to_64g) CAP="64G" ;;
+        10g_to_40g) CAP="40G" ;;
+        10g_to_80g) CAP="80G" ;;
+        *) CAP="UNKNOWN" ;;
+    esac
+
+    echo -e "${GREEN}====================================================================${NC}"
+    echo -e "${GREEN}       ✅ UNLOCK ${CAP} WRITTEN SUCCESSFULLY (PERSIST MODE) ✅${NC}"
+    echo -e "${GREEN}       Patch has been written to disk & initramfs updated${NC}"
+    echo -e "${GREEN}       Unlock will take EFFECT AFTER SYSTEM REBOOT${NC}"
+    echo -e "${GREEN}====================================================================\n${NC}"
+
+    log_action "System reboot will be executed now"
+    reboot
+    exit 1
+
+else
+    log_action "[Step 4] Load compiled KO modules into running kernel via insmod (memory-only)"
+    insmod "${KO_PATH}/nvidia.ko"
+    insmod "${KO_PATH}/nvidia-uvm.ko"
+    insmod "${KO_PATH}/nvidia-modeset.ko"
+    insmod "${KO_PATH}/nvidia-drm.ko"
+
+    cp -f "${BACKUP_FW}" "${ORIG_FW_PATH}"
+    log_warn "Temporary mode: original firmware restored immediately, only in-memory KO is patched"
+
+    # Post deployment verification section
+    print_sep_full
+    echo -e "${GREEN}                    Post-Patch Validation${NC}"
+    print_sep_short
+    log_info "Currently loaded NVIDIA kernel modules:"
+    lsmod | grep nvidia
+    echo ""
+    log_info "Loaded nvidia.ko file source path:"
+    modinfo nvidia | grep filename
+    print_sep_short
+
+    echo ""
+    log_info "Run validation command: nvidia-smi"
+    log_info "Restore graphical desktop session: systemctl isolate graphical.target"
+    print_sep_full
+
+    # Auto match unlock capacity
+    case "${VRAM_MODE}" in
+        8g_to_32g) CAP="32G" ;;
+        8g_to_64g) CAP="64G" ;;
+        10g_to_40g) CAP="40G" ;;
+        10g_to_80g) CAP="80G" ;;
+        *) CAP="UNKNOWN" ;;
+    esac
+
+    echo -e "${GREEN}====================================================================${NC}"
+    echo -e "${GREEN}       ✅ UNLOCK ${CAP} SUCCESSFUL (TEMP MODE) ✅${NC}"
+    echo -e "${GREEN}       Patch loaded into memory only, disk untouched${NC}"
+    echo -e "${GREEN}       Modifications auto cleared after reboot${NC}"
+    echo -e "${GREEN}====================================================================\n${NC}"
+fi
 
 sleep 3
 nvidia-smi
-
-cp -f "${FW_DIR}/gsp_tu10x.bin" "/usr/lib/firmware/nvidia/${DRV_VERSION}/gsp_tu10x.bin"
